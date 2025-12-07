@@ -1,0 +1,47 @@
+# Sensitive configuration files
+config.json
+*.json
+!config.json.template
+
+# Google service account credentials
+smallcase-rebalancer-*.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environment
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
+
+# Playwright
+playwright_content.html
+playwright_screenshot.png
+
+# Test files
+test_*.py
+
+# Backup files
+*_bkp_*.py

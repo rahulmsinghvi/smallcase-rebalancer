@@ -1,0 +1,33 @@
+{
+  "google_sheets": {
+    "sub_smallcase_list": "YOUR_MAIN_SMALLCASE_LIST_GOOGLE_SHEETS_URL",
+    "rah_advisory_smallcase": "YOUR_ADVISORY_SMALLCASE_GOOGLE_SHEETS_URL",
+    "rah_smallcase_stocks": "YOUR_RAHUL_STOCKS_GOOGLE_SHEETS_URL",
+    "sub_smallcase_stocks": "YOUR_SUBODH_STOCKS_GOOGLE_SHEETS_URL"
+  },
+  "email": {
+    "sender_email": "your-email@gmail.com",
+    "recipient_emails": [
+      "recipient1@gmail.com",
+      "recipient2@gmail.com"
+    ]
+  },
+  "aws": {
+    "region": "ap-south-1",
+    "access_key_id": "YOUR_AWS_ACCESS_KEY_ID",
+    "secret_access_key": "YOUR_AWS_SECRET_ACCESS_KEY"
+  },
+  "google_service_account": {
+    "type": "service_account",
+    "project_id": "YOUR_PROJECT_ID",
+    "private_key_id": "YOUR_PRIVATE_KEY_ID",
+    "private_key": "-----BEGIN PRIVATE KEY-----\nYOUR_PRIVATE_KEY_HERE\n-----END PRIVATE KEY-----\n",
+    "client_email": "YOUR_SERVICE_ACCOUNT_EMAIL@YOUR_PROJECT.iam.gserviceaccount.com",
+    "client_id": "YOUR_CLIENT_ID",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+    "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/YOUR_SERVICE_ACCOUNT_EMAIL%40YOUR_PROJECT.iam.gserviceaccount.com",
+    "universe_domain": "googleapis.com"
+  }
+}
