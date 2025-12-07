@@ -2050,52 +2050,146 @@ class SmallcaseEmailTracker:
     def find_new_rebalanced(self, smallcases: List[Dict], previous_top: Optional[str]) -> List[Dict]:
         """Find new rebalanced smallcases since the previous top"""
         if not previous_top:
-            # First run, return all available smallcases
-            return smallcases
-        
+            # First run, return all available smallcases (sorted by date descending)
+            sorted_smallcases = sorted(smallcases, key=lambda x: x.get('lastRebalanced', ''), reverse=True)
+            return sorted_smallcases
+
         # Find the index of the previous top smallcase
         previous_index = None
         for i, sc in enumerate(smallcases):
             if sc['name'] == previous_top:
                 previous_index = i
                 break
-        
-        if previous_index is None:
-            # Previous top not found, return all
-            print(f"Warning: Previous top smallcase '{previous_top}' not found in current list")
-            return smallcases
-        
-        # Return smallcases from index 0 to previous_index (exclusive)
-        return smallcases[:previous_index]
 
-    def check_sheets_update_status(self, smallcases: List[Dict]) -> tuple:
-        """Check which smallcases have outdated Google Sheets"""
+        if previous_index is None:
+            # Previous top not found, return all (sorted by date descending)
+            print(f"Warning: Previous top smallcase '{previous_top}' not found in current list")
+            sorted_smallcases = sorted(smallcases, key=lambda x: x.get('lastRebalanced', ''), reverse=True)
+            return sorted_smallcases
+
+        # Return smallcases from index 0 to previous_index (exclusive), sorted by date descending
+        new_rebalanced = smallcases[:previous_index]
+        sorted_smallcases = sorted(new_rebalanced, key=lambda x: x.get('lastRebalanced', ''), reverse=True)
+        return sorted_smallcases
+
+    def check_sheets_update_status(self, smallcases: List[Dict] = None) -> tuple:
+        """Check which smallcases have outdated Google Sheets
+
+        If smallcases is None, checks all smallcases from self.smallcase_data (for comprehensive report)
+        If smallcases is provided, checks only those from the website fetch (original behavior)
+        """
         outdated_sheets = []
-        
+
+        # If no smallcases provided, use all from the Google Sheets list for comprehensive check
+        if smallcases is None:
+            # Use self.smallcase_data directly with Last Rebalanced and Sheet Last Updated columns
+            print("Checking all smallcases from Google Sheets configuration...")
+
+            try:
+                # Get the input spreadsheet to access Last Rebalanced and Sheet Last Updated columns
+                spreadsheet = self.get_input_spreadsheet()
+                if not spreadsheet:
+                    return []
+
+                sheet1 = spreadsheet.worksheet("Sheet1")
+                records = sheet1.get_all_records()
+
+                for record in records:
+                    status = record.get('Status', '').strip().lower()
+                    entry_type = record.get('Type', '').strip().lower()
+
+                    # Only check active smallcases
+                    if status == 'active' and entry_type == 'smallcase':
+                        name = record.get('Name', '').strip()
+                        last_rebalanced = record.get('Last Rebalanced', '').strip()
+                        sheet_last_updated = record.get('Sheet Last Updated', '').strip()
+                        skip_rebalance = record.get('Skip Rebalance', '').strip()
+
+                        # Check if sheet is outdated (Sheet Last Updated < Last Rebalanced)
+                        if last_rebalanced and sheet_last_updated:
+                            try:
+                                rebal_date = datetime.strptime(last_rebalanced, '%Y-%m-%d')
+                                sheet_date = datetime.strptime(sheet_last_updated, '%Y-%m-%d')
+
+                                if sheet_date < rebal_date:
+                                    # Check if this rebalance should be skipped
+                                    should_skip = False
+
+                                    # Check Skip Rebalance column
+                                    if skip_rebalance:
+                                        # Skip if the Skip Rebalance date matches the rebalanced date
+                                        if skip_rebalance == last_rebalanced:
+                                            should_skip = True
+                                            print(f"Skipping {name} - Skip Rebalance date matches Last Rebalanced date ({last_rebalanced})")
+
+                                    # Check if sheet was updated within reasonable timeframe before rebalance
+                                    if not should_skip:
+                                        days_before_rebalance = (rebal_date - sheet_date).days
+                                        rebalance_weekday = rebal_date.weekday()  # 0=Monday, 1=Tuesday, ..., 6=Sunday
+
+                                        # If rebalance is on Monday (0), skip if updated Fri/Sat/Sun (within 3 days before)
+                                        if rebalance_weekday == 0 and 1 <= days_before_rebalance <= 3:
+                                            should_skip = True
+                                            print(f"Skipping {name} - Sheet updated {days_before_rebalance} day(s) before Monday rebalance ({sheet_last_updated} -> {last_rebalanced})")
+                                        # For any other day (Tue-Sun), skip if updated exactly 1 day before
+                                        elif rebalance_weekday != 0 and days_before_rebalance == 1:
+                                            should_skip = True
+                                            print(f"Skipping {name} - Sheet updated 1 day before rebalance ({sheet_last_updated} -> {last_rebalanced})")
+
+                                    if not should_skip:
+                                        outdated_sheets.append({
+                                            'name': name,
+                                            'rebalanced_date': last_rebalanced,
+                                            'sheet_updated_date': sheet_last_updated
+                                        })
+                            except Exception as e:
+                                print(f"Error comparing dates for {name}: {e}")
+
+            except Exception as e:
+                print(f"Error checking sheets update status: {e}")
+
+            # Sort by rebalanced date in descending order (most recent first)
+            outdated_sheets.sort(key=lambda x: datetime.strptime(x['rebalanced_date'], '%Y-%m-%d'), reverse=True)
+            return outdated_sheets
+
+        # Original behavior: check smallcases from website fetch
         for sc in smallcases:
             # Find corresponding sheet info from Google Sheets data
             sheet_info = None
+
+            # Try exact match first
             for sc_data in self.smallcase_data:
-                if sc_data['name'].lower() in sc['name'].lower() or sc['name'].lower() in sc_data['name'].lower():
+                if sc_data['name'].lower() == sc['name'].lower():
                     sheet_info = sc_data
                     break
-            
+
+            # If no exact match, try substring match (fallback)
+            if not sheet_info:
+                for sc_data in self.smallcase_data:
+                    if sc_data['name'].lower() in sc['name'].lower() or sc['name'].lower() in sc_data['name'].lower():
+                        sheet_info = sc_data
+                        print(f"⚠️  Using substring match for: {sc['name']} -> {sc_data['name']}")
+                        break
+
+            if not sheet_info:
+                print(f"❌ No matching sheet info found for: {sc['name']}")
+
             if sheet_info and sheet_info['sheet_link']:
                 # Get sheet last modified date
                 sheet_modified_date = self.get_sheet_last_modified_date(sheet_info['sheet_link'])
-                
+
                 if sheet_modified_date and sc['lastRebalanced']:
                     try:
                         # Parse rebalanced date
                         rebalanced_date_str = sc['lastRebalanced'].split('T')[0]
                         rebalanced_date = datetime.strptime(rebalanced_date_str, '%Y-%m-%d')
-                        
+
                         # Compare dates (sheet should be updated after rebalance)
                         if sheet_modified_date.date() < rebalanced_date.date():
                             # Check if this rebalance should be skipped based on Skip Rebalance column
                             skip_rebalance_date = sheet_info.get('skip_rebalance', '').strip()
                             should_skip = False
-                            
+
                             if skip_rebalance_date:
                                 try:
                                     # Parse skip rebalance date and compare with rebalanced date
@@ -2104,7 +2198,21 @@ class SmallcaseEmailTracker:
                                         print(f"Skipping outdated sheet notification for {sc['name']} - Skip Rebalance date matches Last Rebalanced date ({rebalanced_date_str})")
                                 except Exception as e:
                                     print(f"Error parsing Skip Rebalance date for {sc['name']}: {e}")
-                            
+
+                            # Check if sheet was updated within reasonable timeframe before rebalance
+                            if not should_skip:
+                                days_before_rebalance = (rebalanced_date - sheet_modified_date.date()).days
+                                rebalance_weekday = rebalanced_date.weekday()  # 0=Monday, 1=Tuesday, ..., 6=Sunday
+
+                                # If rebalance is on Monday (0), skip if updated Fri/Sat/Sun (within 3 days before)
+                                if rebalance_weekday == 0 and 1 <= days_before_rebalance <= 3:
+                                    should_skip = True
+                                    print(f"Skipping {sc['name']} - Sheet updated {days_before_rebalance} day(s) before Monday rebalance ({sheet_modified_date.strftime('%Y-%m-%d')} -> {rebalanced_date_str})")
+                                # For any other day (Tue-Sun), skip if updated exactly 1 day before
+                                elif rebalance_weekday != 0 and days_before_rebalance == 1:
+                                    should_skip = True
+                                    print(f"Skipping {sc['name']} - Sheet updated 1 day before rebalance ({sheet_modified_date.strftime('%Y-%m-%d')} -> {rebalanced_date_str})")
+
                             # Only add to outdated_sheets if not marked to skip
                             if not should_skip:
                                 outdated_sheets.append({
@@ -2114,7 +2222,13 @@ class SmallcaseEmailTracker:
                                 })
                     except Exception as e:
                         print(f"Error comparing dates for {sc['name']}: {e}")
-        
+                elif not sheet_modified_date:
+                    print(f"⚠️  Could not get sheet modified date for: {sc['name']}")
+                elif not sc['lastRebalanced']:
+                    print(f"⚠️  No lastRebalanced date for: {sc['name']}")
+
+        # Sort by rebalanced date in descending order (most recent first)
+        outdated_sheets.sort(key=lambda x: datetime.strptime(x['rebalanced_date'], '%Y-%m-%d'), reverse=True)
         return outdated_sheets
 
     def format_message_content(self, new_rebalanced: List[Dict], outdated_sheets: List[Dict], 
@@ -2297,9 +2411,9 @@ class SmallcaseEmailTracker:
         # Find new rebalanced smallcases
         new_rebalanced = self.find_new_rebalanced(smallcases, previous_top)
         
-        # Check which sheets need updating
+        # Check which sheets need updating - pass None to check ALL smallcases from Google Sheets list
         print("Checking Google Sheets update status...")
-        outdated_sheets = self.check_sheets_update_status(smallcases)
+        outdated_sheets = self.check_sheets_update_status(None)
         
         # Format and send email
         subject, message = self.format_message_content(new_rebalanced, outdated_sheets, 
