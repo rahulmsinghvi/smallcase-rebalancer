@@ -329,7 +329,8 @@ class SmallcaseEmailTracker:
                             'name': name,
                             'sheet_name': sheet_name,
                             'sheet_link': sheet_link,
-                            'type': 'advisory'
+                            'type': 'advisory',
+                            'sheet_last_updated': record.get('Sheet Last Updated', '').strip()
                         })
             
             print(f"Loaded {len(active_smallcases)} active smallcases and {len(active_advisories)} active advisories from Google Sheets")
@@ -421,68 +422,102 @@ class SmallcaseEmailTracker:
             return []
 
     def get_sheet_last_modified_date(self, sheet_link: str) -> Optional[datetime]:
-        """Get the last modified date of a Google Sheet (uses cache if available)"""
+        """Get the last modified date of a Google Sheet (uses cache if available, with fallback methods)"""
         try:
             if not self.gc or not sheet_link:
                 return None
-            
+
             # Check cache first
             if sheet_link in self.sheet_metadata_cache:
                 return self.sheet_metadata_cache[sheet_link]
-            
+
             print(f"Getting metadata for {sheet_link} (not in cache)")
-            
+
             # Extract sheet ID from the link
             if '/spreadsheets/d/' in sheet_link:
                 sheet_id = sheet_link.split('/spreadsheets/d/')[1].split('/')[0]
             else:
                 return None
-            
-            # Open the sheet and get its properties with retry
+
+            # Open the sheet first
             def open_sheet():
                 return self.gc.open_by_key(sheet_id)
-            
+
             sheet = self.execute_with_retry(open_sheet)
             if not sheet:
                 return None
-            
-            # Get sheet metadata using the Drive API with SSL disabled for Mac compatibility
-            # Create Drive service with the same credentials
-            scope = ['https://www.googleapis.com/auth/drive']
-            creds = Credentials.from_service_account_info(self.config['google_service_account'], scopes=scope)
 
-            # Build httplib2 client with SSL disabled
-            import httplib2
-            from google_auth_httplib2 import AuthorizedHttp
+            # Method 1: Try using Drive API (may fail due to org restrictions)
+            try:
+                scope = ['https://www.googleapis.com/auth/drive']
+                creds = Credentials.from_service_account_info(self.config['google_service_account'], scopes=scope)
 
-            http = httplib2.Http(disable_ssl_certificate_validation=True)
-            authorized_http = AuthorizedHttp(creds, http=http)
+                # Build httplib2 client with SSL disabled
+                import httplib2
+                from google_auth_httplib2 import AuthorizedHttp
 
-            drive_service = build('drive', 'v3', http=authorized_http)
+                http = httplib2.Http(disable_ssl_certificate_validation=True)
+                authorized_http = AuthorizedHttp(creds, http=http)
 
-            # Get file metadata with retry
-            def get_metadata():
-                return drive_service.files().get(fileId=sheet_id, fields='modifiedTime').execute()
+                drive_service = build('drive', 'v3', http=authorized_http)
 
-            file_metadata = self.execute_with_retry(get_metadata)
-            if not file_metadata:
-                return None
-                
-            modified_time_str = file_metadata.get('modifiedTime')
-            
-            if modified_time_str:
-                # Parse the ISO format datetime
-                modified_time = datetime.fromisoformat(modified_time_str.replace('Z', '+00:00'))
-                result = modified_time.replace(tzinfo=None)  # Remove timezone for comparison
-                
-                # Cache the result
-                self.sheet_metadata_cache[sheet_link] = result
-                return result
-            
+                # Get file metadata with retry
+                def get_metadata():
+                    return drive_service.files().get(fileId=sheet_id, fields='modifiedTime').execute()
+
+                file_metadata = self.execute_with_retry(get_metadata)
+                if file_metadata and file_metadata.get('modifiedTime'):
+                    modified_time_str = file_metadata.get('modifiedTime')
+                    modified_time = datetime.fromisoformat(modified_time_str.replace('Z', '+00:00'))
+                    result = modified_time.replace(tzinfo=None)  # Remove timezone for comparison
+
+                    # Cache the result
+                    self.sheet_metadata_cache[sheet_link] = result
+                    return result
+            except Exception as e:
+                if '401' in str(e) or 'unauthorized' in str(e).lower():
+                    print(f"  Drive API access denied (401), trying alternative method...")
+                else:
+                    print(f"  Drive API method failed: {e}, trying alternative method...")
+
+            # Method 2: Try using Google Sheets API via gspread
+            try:
+                print(f"  Trying alternative method using Sheets API...")
+                # gspread doesn't expose modified time directly, but we can try via the spreadsheet object
+                # Try to get worksheet and check if there's any metadata
+                spreadsheet = sheet
+                # Get the spreadsheet properties which might include lastModifiedTime
+                if hasattr(spreadsheet, 'client'):
+                    try:
+                        # Try to access the spreadsheet's metadata through Google Sheets API
+                        from googleapiclient.discovery import build as build_sheets
+                        scope = ['https://www.googleapis.com/auth/spreadsheets.readonly']
+                        creds = Credentials.from_service_account_info(self.config['google_service_account'], scopes=scope)
+                        sheets_service = build_sheets('sheets', 'v4', credentials=creds)
+
+                        spreadsheet_info = sheets_service.spreadsheets().get(spreadsheetId=sheet_id).execute()
+                        if spreadsheet_info:
+                            # The spreadsheet object might have properties with modification info
+                            # Check various possible fields
+                            for field in ['modifiedTime', 'properties']:
+                                if field in spreadsheet_info:
+                                    print(f"  Found metadata field: {field}")
+                                    if field == 'modifiedTime':
+                                        modified_time_str = spreadsheet_info[field]
+                                        modified_time = datetime.fromisoformat(modified_time_str.replace('Z', '+00:00'))
+                                        result = modified_time.replace(tzinfo=None)
+                                        self.sheet_metadata_cache[sheet_link] = result
+                                        return result
+                    except Exception as e2:
+                        print(f"  Sheets API method also failed: {e2}")
+            except Exception as e:
+                print(f"  Alternative method setup failed: {e}")
+
+            print(f"  Could not retrieve metadata - proceeding without it")
             return None
-            
+
         except Exception as e:
-            print(f"Error getting sheet last modified date for {sheet_link}: {e}")
+            print(f"Error in get_sheet_last_modified_date for {sheet_link}: {e}")
             return None
 
     def execute_with_retry(self, func, *args, **kwargs):
@@ -676,39 +711,12 @@ class SmallcaseEmailTracker:
                 print(f"Failed to get data for {smallcase_name}")
                 return [], None
 
-            # Try to get last modified date, but don't fail if it doesn't work
+            # Try to get last modified date using get_sheet_last_modified_date, but don't fail if it doesn't work
             last_modified_date = None
             try:
-                # Extract sheet ID for metadata call
-                sheet_id = None
-                if '/spreadsheets/d/' in sheet_link:
-                    sheet_id = sheet_link.split('/spreadsheets/d/')[1].split('/')[0]
-
-                if sheet_id:
-                    # Try to get metadata - this may fail on Mac due to SSL issues
-                    # Use google_auth_httplib2 to create authorized http with SSL disabled
-                    import httplib2
-                    from google_auth_httplib2 import AuthorizedHttp
-
-                    # Create httplib2 client with SSL disabled
-                    http = httplib2.Http(disable_ssl_certificate_validation=True)
-
-                    # Get credentials
-                    scope = ['https://www.googleapis.com/auth/drive']
-                    creds = Credentials.from_service_account_info(self.config['google_service_account'], scopes=scope)
-
-                    # Create authorized http client
-                    authorized_http = AuthorizedHttp(creds, http=http)
-
-                    # Build Drive service using the authorized http client
-                    drive_service = build('drive', 'v3', http=authorized_http)
-                    file_metadata = drive_service.files().get(fileId=sheet_id, fields='modifiedTime').execute()
-
-                    if file_metadata and file_metadata.get('modifiedTime'):
-                        modified_time_str = file_metadata.get('modifiedTime')
-                        modified_time = datetime.fromisoformat(modified_time_str.replace('Z', '+00:00'))
-                        last_modified_date = modified_time.replace(tzinfo=None)
-                        print(f"Got metadata for {smallcase_name}: last modified {last_modified_date}")
+                last_modified_date = self.get_sheet_last_modified_date(sheet_link)
+                if last_modified_date:
+                    print(f"Got metadata for {smallcase_name}: last modified {last_modified_date}")
             except Exception as e:
                 print(f"Could not get metadata for {smallcase_name}, continuing without it: {e}")
                 # Continue without metadata - not critical
@@ -1433,11 +1441,35 @@ class SmallcaseEmailTracker:
                             print(f"  -> Normal (updated within 4 weeks)")
                     else:
                         print(f"  -> Could not get last modified date")
-                        # Consider it long overdue if we can't get the date
-                        long_overdue.append({
-                            'name': advisory['name'],
-                            'last_updated': 'Unknown'
-                        })
+                        stored_date_str = advisory.get('sheet_last_updated', '')
+                        if stored_date_str:
+                            try:
+                                last_modified_stored = datetime.strptime(stored_date_str, '%Y-%m-%d')
+                                print(f"  -> Using stored date from Sheet1: {stored_date_str}")
+                                if last_modified_stored >= two_days_ago:
+                                    recently_updated.append({
+                                        'name': advisory['name'],
+                                        'last_updated': stored_date_str
+                                    })
+                                    print(f"  -> Recently updated (from stored date)")
+                                elif last_modified_stored <= four_weeks_ago:
+                                    long_overdue.append({
+                                        'name': advisory['name'],
+                                        'last_updated': stored_date_str
+                                    })
+                                    print(f"  -> Long overdue (from stored date)")
+                                else:
+                                    print(f"  -> Normal (updated within 4 weeks, from stored date)")
+                            except Exception:
+                                long_overdue.append({
+                                    'name': advisory['name'],
+                                    'last_updated': 'Unknown'
+                                })
+                        else:
+                            long_overdue.append({
+                                'name': advisory['name'],
+                                'last_updated': 'Unknown'
+                            })
             
             print(f"Advisory processing complete:")
             print(f"  - Recently updated: {len(recently_updated)}")
@@ -1524,10 +1556,10 @@ class SmallcaseEmailTracker:
         return filtered
 
     def fetch_smallcases(self) -> List[Dict]:
-        """Fetch smallcase data from the website using Playwright"""
+        """Fetch smallcase data from the website using Playwright (with fallback)"""
         try:
             print(f"Fetching data from: {self.url}")
-            print("Using Playwright to render JavaScript content...")
+            print("Attempting to use Playwright to render JavaScript content...")
 
             # Load the last timestamp from JSON file
             last_timestamp = None
@@ -1542,97 +1574,107 @@ class SmallcaseEmailTracker:
                 except Exception as e:
                     print(f"Error reading timestamp: {e}")
 
-            with sync_playwright() as p:
-                # Launch browser in headless mode
-                browser = p.chromium.launch(headless=True)
-                page = browser.new_page()
+            try:
+                with sync_playwright() as p:
+                    # Launch browser in headless mode
+                    browser = p.chromium.launch(headless=True)
+                    page = browser.new_page()
 
-                # Navigate to the URL
-                print("Loading page...")
-                page.goto(self.url, wait_until="networkidle", timeout=60000)
+                    # Navigate to the URL
+                    print("Loading page...")
+                    page.goto(self.url, wait_until="networkidle", timeout=60000)
 
-                # Wait a bit for initial content
-                print("Waiting for initial content...")
-                page.wait_for_timeout(3000)
+                    # Wait a bit for initial content
+                    print("Waiting for initial content...")
+                    page.wait_for_timeout(3000)
 
-                # Extract smallcases with Load More clicking
-                all_smallcases = []
-                load_more_attempts = 0
-                max_attempts = 50  # Prevent infinite loop
-                found_old_smallcase = False
+                    # Extract smallcases with Load More clicking
+                    all_smallcases = []
+                    load_more_attempts = 0
+                    max_attempts = 50  # Prevent infinite loop
+                    found_old_smallcase = False
 
-                while load_more_attempts < max_attempts and not found_old_smallcase:
-                    # Get current page HTML
-                    html_content = page.content()
+                    while load_more_attempts < max_attempts and not found_old_smallcase:
+                        # Get current page HTML
+                        html_content = page.content()
 
-                    # Extract smallcases from current page
-                    current_smallcases = self.extract_smallcases_with_dates(html_content)
-                    print(f"Extracted {len(current_smallcases)} smallcases from page")
+                        # Extract smallcases from current page
+                        current_smallcases = self.extract_smallcases_with_dates(html_content)
+                        print(f"Extracted {len(current_smallcases)} smallcases from page")
 
-                    # Add new smallcases to our list (avoid duplicates)
-                    existing_names = {sc['name'] for sc in all_smallcases}
-                    for sc in current_smallcases:
-                        if sc['name'] not in existing_names:
-                            all_smallcases.append(sc)
+                        # Add new smallcases to our list (avoid duplicates)
+                        existing_names = {sc['name'] for sc in all_smallcases}
+                        for sc in current_smallcases:
+                            if sc['name'] not in existing_names:
+                                all_smallcases.append(sc)
 
-                            # Check if this smallcase's date is older than our timestamp
-                            if last_timestamp and sc.get('lastRebalanced'):
+                                # Check if this smallcase's date is older than our timestamp
+                                if last_timestamp and sc.get('lastRebalanced'):
+                                    try:
+                                        sc_date = datetime.strptime(sc['lastRebalanced'], '%Y-%m-%d')
+                                        if sc_date <= last_timestamp:
+                                            print(f"Found smallcase with date <= last timestamp: {sc['name']} ({sc['lastRebalanced']})")
+                                            found_old_smallcase = True
+                                            break
+                                    except:
+                                        pass
+
+                        if found_old_smallcase:
+                            break
+
+                        # Try to click "Load more" button
+                        try:
+                            # Look for "Load more" button
+                            load_more_button = page.locator('button:has-text("Load more"), button:has-text("load more"), a:has-text("Load more")').first
+                            if load_more_button.is_visible(timeout=2000):
+                                print(f"Clicking 'Load more' button (attempt {load_more_attempts + 1})...")
+                                load_more_button.click()
+                                page.wait_for_timeout(2000)  # Wait for new content
+                                load_more_attempts += 1
+                            else:
+                                print("No more 'Load more' button found")
+                                break
+                        except Exception as e:
+                            print(f"Could not find or click 'Load more' button: {e}")
+                            break
+
+                    # Close browser
+                    browser.close()
+
+                    print(f"Total smallcases extracted: {len(all_smallcases)}")
+
+                    # Filter to only include smallcases newer than last timestamp
+                    if last_timestamp:
+                        filtered_smallcases = []
+                        for sc in all_smallcases:
+                            if sc.get('lastRebalanced'):
                                 try:
                                     sc_date = datetime.strptime(sc['lastRebalanced'], '%Y-%m-%d')
-                                    if sc_date <= last_timestamp:
-                                        print(f"Found smallcase with date <= last timestamp: {sc['name']} ({sc['lastRebalanced']})")
-                                        found_old_smallcase = True
-                                        break
+                                    if sc_date > last_timestamp:
+                                        filtered_smallcases.append(sc)
                                 except:
-                                    pass
-
-                    if found_old_smallcase:
-                        break
-
-                    # Try to click "Load more" button
-                    try:
-                        # Look for "Load more" button
-                        load_more_button = page.locator('button:has-text("Load more"), button:has-text("load more"), a:has-text("Load more")').first
-                        if load_more_button.is_visible(timeout=2000):
-                            print(f"Clicking 'Load more' button (attempt {load_more_attempts + 1})...")
-                            load_more_button.click()
-                            page.wait_for_timeout(2000)  # Wait for new content
-                            load_more_attempts += 1
-                        else:
-                            print("No more 'Load more' button found")
-                            break
-                    except Exception as e:
-                        print(f"Could not find or click 'Load more' button: {e}")
-                        break
-
-                # Close browser
-                browser.close()
-
-                print(f"Total smallcases extracted: {len(all_smallcases)}")
-
-                # Filter to only include smallcases newer than last timestamp
-                if last_timestamp:
-                    filtered_smallcases = []
-                    for sc in all_smallcases:
-                        if sc.get('lastRebalanced'):
-                            try:
-                                sc_date = datetime.strptime(sc['lastRebalanced'], '%Y-%m-%d')
-                                if sc_date > last_timestamp:
+                                    # If we can't parse the date, include it
                                     filtered_smallcases.append(sc)
-                            except:
-                                # If we can't parse the date, include it
+                            else:
+                                # If no date, include it
                                 filtered_smallcases.append(sc)
-                        else:
-                            # If no date, include it
-                            filtered_smallcases.append(sc)
 
-                    print(f"Filtered to {len(filtered_smallcases)} smallcases newer than {last_timestamp}")
-                    return filtered_smallcases
-                else:
-                    return all_smallcases
+                        print(f"Filtered to {len(filtered_smallcases)} smallcases newer than {last_timestamp}")
+                        return filtered_smallcases
+                    else:
+                        return all_smallcases
+
+            except ImportError as ie:
+                print(f"Playwright not available: {ie}")
+                print("Falling back to requests-based method...")
+                return self.fetch_smallcases_fallback()
+            except Exception as e:
+                print(f"Error with Playwright: {e}")
+                print("Falling back to requests-based method...")
+                return self.fetch_smallcases_fallback()
 
         except Exception as e:
-            print(f"Error fetching data with Playwright: {e}")
+            print(f"Error in fetch_smallcases: {e}")
             import traceback
             traceback.print_exc()
             # Fallback to old method
@@ -1668,14 +1710,15 @@ class SmallcaseEmailTracker:
                     text = stat_box.get_text(strip=True)
                     # Check if this looks like a date (contains month name or numbers)
                     if any(month in text for month in ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']):
-                        # Parse the date
-                        try:
-                            # Format: "Dec 8, 2025" -> "2025-12-08"
-                            parsed_date = datetime.strptime(text, '%b %d, %Y')
-                            rebalance_date = parsed_date.strftime('%Y-%m-%d')
+                        for fmt in ['%d %b, %Y', '%b %d, %Y', '%d %B, %Y', '%B %d, %Y']:
+                            try:
+                                parsed_date = datetime.strptime(text, fmt)
+                                rebalance_date = parsed_date.strftime('%Y-%m-%d')
+                                break
+                            except:
+                                pass
+                        if rebalance_date:
                             break
-                        except:
-                            pass
 
                 smallcases.append({
                     'name': name,
@@ -2106,42 +2149,55 @@ class SmallcaseEmailTracker:
                         skip_rebalance = record.get('Skip Rebalance', '').strip()
 
                         # Check if sheet is outdated (Sheet Last Updated < Last Rebalanced)
-                        if last_rebalanced and sheet_last_updated:
+                        if last_rebalanced:
                             try:
                                 rebal_date = datetime.strptime(last_rebalanced, '%Y-%m-%d')
-                                sheet_date = datetime.strptime(sheet_last_updated, '%Y-%m-%d')
 
-                                if sheet_date < rebal_date:
-                                    # Check if this rebalance should be skipped
-                                    should_skip = False
-
-                                    # Check Skip Rebalance column
-                                    if skip_rebalance:
-                                        # Skip if the Skip Rebalance date matches the rebalanced date
-                                        if skip_rebalance == last_rebalanced:
-                                            should_skip = True
-                                            print(f"Skipping {name} - Skip Rebalance date matches Last Rebalanced date ({last_rebalanced})")
-
-                                    # Check if sheet was updated within reasonable timeframe before rebalance
-                                    if not should_skip:
-                                        days_before_rebalance = (rebal_date - sheet_date).days
-                                        rebalance_weekday = rebal_date.weekday()  # 0=Monday, 1=Tuesday, ..., 6=Sunday
-
-                                        # If rebalance is on Monday (0), skip if updated Fri/Sat/Sun (within 3 days before)
-                                        if rebalance_weekday == 0 and 1 <= days_before_rebalance <= 3:
-                                            should_skip = True
-                                            print(f"Skipping {name} - Sheet updated {days_before_rebalance} day(s) before Monday rebalance ({sheet_last_updated} -> {last_rebalanced})")
-                                        # For any other day (Tue-Sun), skip if updated exactly 1 day before
-                                        elif rebalance_weekday != 0 and days_before_rebalance == 1:
-                                            should_skip = True
-                                            print(f"Skipping {name} - Sheet updated 1 day before rebalance ({sheet_last_updated} -> {last_rebalanced})")
-
+                                if not sheet_last_updated:
+                                    # Sheet has never been updated — always outdated unless explicitly skipped
+                                    should_skip = skip_rebalance == last_rebalanced
+                                    if should_skip:
+                                        print(f"Skipping {name} - Skip Rebalance date matches Last Rebalanced date ({last_rebalanced})")
                                     if not should_skip:
                                         outdated_sheets.append({
                                             'name': name,
                                             'rebalanced_date': last_rebalanced,
-                                            'sheet_updated_date': sheet_last_updated
+                                            'sheet_updated_date': 'Never'
                                         })
+                                else:
+                                    sheet_date = datetime.strptime(sheet_last_updated, '%Y-%m-%d')
+
+                                    if sheet_date < rebal_date:
+                                        # Check if this rebalance should be skipped
+                                        should_skip = False
+
+                                        # Check Skip Rebalance column
+                                        if skip_rebalance:
+                                            # Skip if the Skip Rebalance date matches the rebalanced date
+                                            if skip_rebalance == last_rebalanced:
+                                                should_skip = True
+                                                print(f"Skipping {name} - Skip Rebalance date matches Last Rebalanced date ({last_rebalanced})")
+
+                                        # Check if sheet was updated within reasonable timeframe before rebalance
+                                        if not should_skip:
+                                            days_before_rebalance = (rebal_date - sheet_date).days
+                                            rebalance_weekday = rebal_date.weekday()  # 0=Monday, 1=Tuesday, ..., 6=Sunday
+
+                                            # If rebalance is on Monday (0), skip if updated Fri/Sat/Sun (within 3 days before)
+                                            if rebalance_weekday == 0 and 1 <= days_before_rebalance <= 3:
+                                                should_skip = True
+                                                print(f"Skipping {name} - Sheet updated {days_before_rebalance} day(s) before Monday rebalance ({sheet_last_updated} -> {last_rebalanced})")
+                                            # For any other day (Tue-Sun), skip if updated exactly 1 day before
+                                            elif rebalance_weekday != 0 and days_before_rebalance == 1:
+                                                should_skip = True
+                                                print(f"Skipping {name} - Sheet updated 1 day before rebalance ({sheet_last_updated} -> {last_rebalanced})")
+
+                                        if not should_skip:
+                                            outdated_sheets.append({
+                                                'name': name,
+                                                'rebalanced_date': last_rebalanced,
+                                                'sheet_updated_date': sheet_last_updated
+                                            })
                             except Exception as e:
                                 print(f"Error comparing dates for {name}: {e}")
 
