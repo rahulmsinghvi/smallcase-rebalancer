@@ -43,10 +43,8 @@ class SmallcaseEmailTracker:
 
         # Input spreadsheet URLs from config
         self.sub_smallcase_list = self.config['google_sheets']['sub_smallcase_list']
-        self.rah_advisory_smallcase = self.config['google_sheets']['rah_advisory_smallcase']
 
         # Output spreadsheet URLs from config
-        self.rah_smallcase_stocks = self.config['google_sheets']['rah_smallcase_stocks']
         self.sub_smallcase_stocks = self.config['google_sheets']['sub_smallcase_stocks']
 
         # Initialize Google Sheets client
@@ -91,8 +89,7 @@ class SmallcaseEmailTracker:
 
             # Validate required fields
             required_fields = {
-                'google_sheets': ['sub_smallcase_list', 'rah_advisory_smallcase',
-                                 'rah_smallcase_stocks', 'sub_smallcase_stocks'],
+                'google_sheets': ['sub_smallcase_list', 'sub_smallcase_stocks'],
                 'email': ['sender_email', 'recipient_emails'],
                 'google_service_account': ['type', 'project_id', 'private_key_id', 'private_key',
                                           'client_email', 'client_id', 'auth_uri', 'token_uri',
@@ -334,84 +331,6 @@ class SmallcaseEmailTracker:
             traceback.print_exc()
             return [], []
 
-    def load_advisory_smallcase_data(self) -> List[Dict]:
-        """Load advisory smallcase data from rah_advisory_smallcase sheet (both Smallcases and SOIC India tabs)"""
-        try:
-            if not self.gc:
-                print("Google Sheets client not initialized")
-                return []
-            
-            print(f"Loading advisory smallcase data from: {self.rah_advisory_smallcase}")
-            
-            # Open the advisory spreadsheet
-            try:
-                spreadsheet = self.gc.open_by_url(self.rah_advisory_smallcase)
-                print(f"Successfully opened advisory spreadsheet: {spreadsheet.title}")
-            except Exception as e:
-                print(f"Error opening advisory spreadsheet: {e}")
-                return []
-            
-            advisory_data = []
-            
-            # Access the "Smallcases" tab
-            try:
-                smallcases_sheet = spreadsheet.worksheet("Smallcases")
-                print(f"Accessing worksheet: {smallcases_sheet.title}")
-                
-                # Get all records (skipping header row)
-                smallcases_records = smallcases_sheet.get_all_records()
-                print(f"Found {len(smallcases_records)} records in Smallcases tab")
-                
-                for record in smallcases_records:
-                    smallcase_name = record.get('Smallcase Name', '').strip()
-                    nse_code = record.get('NSE Code', '').strip()
-                    
-                    if smallcase_name and nse_code:
-                        advisory_data.append({
-                            'smallcase_name': smallcase_name,
-                            'nse_code': nse_code,
-                            'source_tab': 'Smallcases'
-                        })
-                
-                print(f"Loaded {len([d for d in advisory_data if d['source_tab'] == 'Smallcases'])} records from Smallcases tab")
-                
-            except Exception as e:
-                print(f"Error accessing Smallcases worksheet: {e}")
-            
-            # Access the "SOIC India" tab
-            try:
-                soic_sheet = spreadsheet.worksheet("SOIC India")
-                print(f"Accessing worksheet: {soic_sheet.title}")
-                
-                # Get all records (skipping header row)
-                soic_records = soic_sheet.get_all_records()
-                print(f"Found {len(soic_records)} records in SOIC India tab")
-                
-                for record in soic_records:
-                    advisory_name = record.get('Advisory Name', '').strip()
-                    nse_code = record.get('NSE Code', '').strip()
-                    
-                    if advisory_name and nse_code:
-                        advisory_data.append({
-                            'smallcase_name': advisory_name,  # Using same key for consistency
-                            'nse_code': nse_code,
-                            'source_tab': 'SOIC India'
-                        })
-                
-                print(f"Loaded {len([d for d in advisory_data if d['source_tab'] == 'SOIC India'])} records from SOIC India tab")
-                
-            except Exception as e:
-                print(f"Error accessing SOIC India worksheet: {e}")
-            
-            print(f"Total loaded {len(advisory_data)} advisory smallcase-stock mappings from both tabs")
-            return advisory_data
-            
-        except Exception as e:
-            print(f"Error loading advisory smallcase data: {e}")
-            import traceback
-            traceback.print_exc()
-            return []
-
     def _load_content_hash_cache(self) -> dict:
         """Load persisted per-sheet content hashes used for change detection"""
         if os.path.exists(self.content_hash_cache_file):
@@ -613,6 +532,32 @@ class SmallcaseEmailTracker:
             return value != 0.0
         except ValueError:
             return False
+
+    def parse_weightage_value(self, weightage_str: str) -> Optional[float]:
+        """Normalize a raw weightage cell to a percentage-scale number.
+
+        Different sheets express the same weight differently - 4.6, 4.6%, 0.046, and 0.046%
+        are all meant to be 4.6. A '%' sign carries no scale information by itself (people use
+        it inconsistently with both fraction and percent-style numbers), so the scale is
+        inferred from magnitude: anything smaller than 1 is treated as a fraction and scaled
+        up by 100.
+        """
+        if not weightage_str or not str(weightage_str).strip():
+            return None
+
+        cleaned = str(weightage_str).strip().replace('%', '').replace(' ', '')
+        if not cleaned or cleaned.lower() in ['nan', 'none', 'null']:
+            return None
+
+        try:
+            value = float(cleaned)
+        except ValueError:
+            return None
+
+        if value != 0.0 and abs(value) < 1:
+            value *= 100
+
+        return value
 
     def get_special_row_range(self, smallcase_name: str) -> tuple:
         """Get special row range for specific smallcases"""
@@ -910,6 +855,7 @@ class SmallcaseEmailTracker:
                     extracted_data.append({
                         'nse_code': final_nse_code,
                         'weightage': weightage,
+                        'weightage_value': self.parse_weightage_value(weightage),
                         'smallcase_name': smallcase_name
                     })
                     valid_rows += 1
@@ -931,198 +877,51 @@ class SmallcaseEmailTracker:
             return [], last_modified_date
 
     def aggregate_nse_data(self, all_data: List[Dict]) -> List[Dict]:
-        """Group by NSE Code and aggregate smallcase names and counts"""
+        """Group by NSE Code and aggregate smallcase names, counts, and total weightage"""
         nse_groups = {}
-        
+
         for item in all_data:
             nse_code = item['nse_code']
             smallcase_name = item['smallcase_name']
-            
+            weightage_value = item.get('weightage_value') or 0.0
+
             if nse_code not in nse_groups:
                 nse_groups[nse_code] = {
                     'smallcase_names': set(),
-                    'count': 0
+                    'total_weightage': 0.0
                 }
-            
+
             nse_groups[nse_code]['smallcase_names'].add(smallcase_name)
-        
+            nse_groups[nse_code]['total_weightage'] += weightage_value
+
         # Convert to final format
         aggregated = []
         for nse_code, data in nse_groups.items():
             smallcase_names_str = ', '.join(sorted(data['smallcase_names']))
             count = len(data['smallcase_names'])
-            
+
             aggregated.append({
                 'nse_code': nse_code,
                 'smallcase_count': count,
-                'smallcase_names': smallcase_names_str
+                'smallcase_names': smallcase_names_str,
+                'total_weightage': round(data['total_weightage'], 2)
             })
-        
+
         # Sort by NSE Code
         aggregated.sort(key=lambda x: x['nse_code'])
         return aggregated
 
-    def merge_advisory_data_with_aggregated(self, aggregated_data: List[Dict], advisory_data: List[Dict]) -> List[Dict]:
-        """Merge advisory smallcase data with aggregated data for rah_smallcase_stocks"""
-        if not advisory_data:
-            print("No advisory data to merge")
-            return aggregated_data
-        
-        print(f"Merging {len(advisory_data)} advisory records with {len(aggregated_data)} aggregated records")
-        
-        # Create a lookup dictionary for advisory data by NSE code
-        advisory_lookup = {}
-        for item in advisory_data:
-            nse_code = item['nse_code']
-            smallcase_name = item['smallcase_name']
-            
-            if nse_code not in advisory_lookup:
-                advisory_lookup[nse_code] = set()
-            advisory_lookup[nse_code].add(smallcase_name)
-        
-        # Create a copy of aggregated data and update with advisory data
-        merged_data = []
-        existing_nse_codes = set()
-        
-        # First, update existing records
-        for item in aggregated_data:
-            nse_code = item['nse_code']
-            existing_nse_codes.add(nse_code)
-            
-            if nse_code in advisory_lookup:
-                # Merge the smallcase names
-                existing_names = set(name.strip() for name in item['smallcase_names'].split(',') if name.strip())
-                advisory_names = advisory_lookup[nse_code]
-                combined_names = existing_names.union(advisory_names)
-                
-                merged_item = item.copy()
-                merged_item['smallcase_count'] = len(combined_names)
-                merged_item['smallcase_names'] = ', '.join(sorted(combined_names))
-                merged_data.append(merged_item)
-                
-                print(f"Updated {nse_code}: added {len(advisory_names)} advisory smallcases")
-            else:
-                # No advisory data for this NSE code, keep as is
-                merged_data.append(item)
-        
-        # Add new NSE codes that only exist in advisory data
-        for nse_code, smallcase_names in advisory_lookup.items():
-            if nse_code not in existing_nse_codes:
-                merged_data.append({
-                    'nse_code': nse_code,
-                    'smallcase_count': len(smallcase_names),
-                    'smallcase_names': ', '.join(sorted(smallcase_names))
-                })
-                print(f"Added new {nse_code}: {len(smallcase_names)} advisory smallcases")
-        
-        # Sort by NSE Code
-        merged_data.sort(key=lambda x: x['nse_code'])
-        
-        print(f"Merge complete: {len(merged_data)} total records (was {len(aggregated_data)})")
-        return merged_data
-
-    def update_sheet2(self, aggregated_data: List[Dict], use_merged_data: bool = False) -> None:
-        """Update Sheet1 with aggregated data (columns A, C, D - preserving column B for Change %) in rah_smallcase_stocks - HEADERS PRESERVED"""
-        try:
-            if not self.gc:
-                print("Google Sheets client not initialized")
-                return
-            
-            print(f"Updating output1 (smallcase_stocks): {self.rah_smallcase_stocks}")
-            try:
-                spreadsheet = self.gc.open_by_url(self.rah_smallcase_stocks)
-                print(f"Successfully opened output1 spreadsheet: {spreadsheet.title}")
-            except Exception as e:
-                print(f"Error opening output1 spreadsheet: {e}")
-                return
-            
-            # Try to get Sheet1, create if it doesn't exist
-            try:
-                sheet1 = spreadsheet.worksheet("Sheet1")
-                print("Found existing Sheet1")
-            except:
-                sheet1 = spreadsheet.add_worksheet(title="Sheet1", rows=1000, cols=10)
-                print("Created new Sheet1")
-            
-            # Check if headers exist, if not add them (for rah_smallcase_stocks: A=NSE Code, B=Change %, C=Smallcase Count, D=Smallcase Name)
-            try:
-                headers_row = sheet1.row_values(1)
-                if not headers_row or len(headers_row) < 4:
-                    # Set headers for columns A, C, D (preserve existing column B for Change %)
-                    # Column B (Change %) should already exist and be preserved
-                    headers_update = [
-                        ['NSE Code'],      # Column A
-                        ['Smallcase Count'], # Column C
-                        ['Smallcase Name']   # Column D
-                    ]
-                    sheet1.update(values=[headers_update[0]], range_name='A1:A1')  # NSE Code
-                    sheet1.update(values=[headers_update[1]], range_name='C1:C1')  # Smallcase Count
-                    sheet1.update(values=[headers_update[2]], range_name='D1:D1')  # Smallcase Name
-                    print("Added headers to columns A, C, D (preserving column B for Change %)")
-                else:
-                    print(f"Headers already exist: {headers_row[:4]}")
-            except:
-                # Set headers if there's any issue - but preserve column B
-                headers_update = [
-                    ['NSE Code'],      # Column A
-                    ['Smallcase Count'], # Column C
-                    ['Smallcase Name']   # Column D
-                ]
-                sheet1.update(values=[headers_update[0]], range_name='A1:A1')  # NSE Code
-                sheet1.update(values=[headers_update[1]], range_name='C1:C1')  # Smallcase Count
-                sheet1.update(values=[headers_update[2]], range_name='D1:D1')  # Smallcase Name
-                print("Set headers for columns A, C, D (preserving column B for Change %)")
-            
-            # Clear only the data in columns A, C, D (preserve column B for Change % and other columns and KEEP HEADERS IN ROW 1)
-            if aggregated_data:
-                # First, clear existing data in columns A, C, D (but PRESERVE the header row and column B)
-                existing_data = sheet1.get_all_values()
-                if len(existing_data) > 1:  # If there are data rows beyond header
-                    # Clear only columns A, C, D from row 2 onwards (PRESERVE ROW 1 HEADERS and COLUMN B for Change %)
-                    last_row = len(existing_data)
-                    clear_ranges = [f'A2:A{last_row}', f'C2:D{last_row}']
-                    sheet1.batch_clear(clear_ranges)
-                    print(f"Cleared existing data in ranges A2:A{last_row} and C2:D{last_row} (HEADERS and Change % column B PRESERVED)")
-                
-                # Add new data to columns A, C, D only (preserving column B for Change %)
-                # Prepare data for batch update to columns A, C, D
-                nse_codes = [[item['nse_code']] for item in aggregated_data]
-                smallcase_counts = [[item['smallcase_count']] for item in aggregated_data]
-                smallcase_names = [[item['smallcase_names']] for item in aggregated_data]
-
-                # Update columns A, C, D with new data (starting from row 2, HEADERS IN ROW 1 UNTOUCHED, COLUMN B PRESERVED)
-                end_row = len(aggregated_data) + 1
-
-                # Update each column separately to preserve column B
-                sheet1.update(values=nse_codes, range_name=f'A2:A{end_row}')       # NSE Code
-                sheet1.update(values=smallcase_counts, range_name=f'C2:C{end_row}') # Smallcase Count
-                sheet1.update(values=smallcase_names, range_name=f'D2:D{end_row}')  # Smallcase Name
-
-                print(f"Updated columns A, C, D in Sheet1 with {len(aggregated_data)} records")
-                print("Row 1 headers and column B (Change %) and other columns (E, F, etc.) preserved with formulas and formatting")
-            else:
-                # If no data, clear only columns A, C, D (KEEP HEADERS IN ROW 1 and PRESERVE COLUMN B)
-                existing_data = sheet1.get_all_values()
-                if len(existing_data) > 1:
-                    last_row = len(existing_data)
-                    clear_ranges = [f'A2:A{last_row}', f'C2:D{last_row}']
-                    sheet1.batch_clear(clear_ranges)
-                    print(f"Cleared data in columns A, C, D (HEADERS and Change % column B PRESERVED, no new data to add)")
-            
-            # Remove and reapply filters (this should preserve other columns)
-            self.apply_filters_to_output_sheet(sheet1)
-            
-        except Exception as e:
-            print(f"Error updating Sheet1: {e}")
-
-
     def update_additional_output_sheet(self, aggregated_data: List[Dict]) -> None:
-        """Update Sheet1 with aggregated data (only columns A, B, C) in stocks_list - HEADERS PRESERVED"""
+        """Update Sheet1 with aggregated data (columns A, B, C, D) in stocks_list - HEADERS PRESERVED
+
+        Columns: A=NSE Code, B=Smallcase Count, C=Total Weightage, D=Smallcase Name.
+        Columns after D are untouched - they carry the user's own conditional formatting/formulas.
+        """
         try:
             if not self.gc:
                 print("Google Sheets client not initialized")
                 return
-            
+
             print(f"Updating output2 (stocks_list): {self.sub_smallcase_stocks}")
             try:
                 spreadsheet = self.gc.open_by_url(self.sub_smallcase_stocks)
@@ -1130,7 +929,7 @@ class SmallcaseEmailTracker:
             except Exception as e:
                 print(f"Error opening output2 spreadsheet: {e}")
                 return
-            
+
             # Try to get Sheet1, create if it doesn't exist
             try:
                 sheet1 = spreadsheet.worksheet("Sheet1")
@@ -1138,62 +937,108 @@ class SmallcaseEmailTracker:
             except:
                 sheet1 = spreadsheet.add_worksheet(title="Sheet1", rows=1000, cols=10)
                 print("Created new Sheet1 in output2 spreadsheet")
-            
+
+            # One-time layout migration: if column C isn't already "Total Weightage", it holds
+            # the old "Smallcase Name" layout. Insert a new blank column at C so the existing
+            # C, D, E, ... (including the user's formulas/conditional formatting) shift right to
+            # D, E, F, ... untouched, then claim the freed-up C for Total Weightage.
+            headers_row = sheet1.row_values(1)
+            if headers_row and len(headers_row) >= 3 and headers_row[2].strip() and headers_row[2].strip() != 'Total Weightage':
+                print(f"Migrating output2 layout: inserting new column C (old C header was '{headers_row[2]}')")
+                spreadsheet.batch_update({
+                    "requests": [{
+                        "insertDimension": {
+                            "range": {"sheetId": sheet1.id, "dimension": "COLUMNS", "startIndex": 2, "endIndex": 3},
+                            "inheritFromBefore": False
+                        }
+                    }]
+                })
+                print("Inserted new column C - old C, D, E, ... shifted to D, E, F, ...")
+                headers_row = sheet1.row_values(1)
+
             # Check if headers exist, if not add them
             try:
-                headers_row = sheet1.row_values(1)
-                if not headers_row or len(headers_row) < 3:
-                    # Set headers only for columns A, B, C
-                    headers = ['NSE Code', 'Smallcase Count', 'Smallcase Name']
-                    sheet1.update(values=[headers], range_name='A1:C1')
-                    print("Added headers to columns A, B, C in output2 sheet")
+                if not headers_row or len(headers_row) < 4 or headers_row[2].strip() != 'Total Weightage':
+                    headers = ['NSE Code', 'Smallcase Count', 'Total Weightage', 'Smallcase Name']
+                    sheet1.update(values=[headers], range_name='A1:D1')
+                    print("Set headers for columns A, B, C, D in output2 sheet")
                 else:
-                    print(f"Headers already exist in output2 sheet: {headers_row[:3]}")
+                    print(f"Headers already exist in output2 sheet: {headers_row[:4]}")
             except:
-                # Set headers if there's any issue
-                headers = ['NSE Code', 'Smallcase Count', 'Smallcase Name']
-                sheet1.update(values=[headers], range_name='A1:C1')
-                print("Set headers for columns A, B, C in output2 sheet")
-            
-            # Clear only the data in columns A, B, C (preserve other columns and KEEP HEADERS IN ROW 1)
+                headers = ['NSE Code', 'Smallcase Count', 'Total Weightage', 'Smallcase Name']
+                sheet1.update(values=[headers], range_name='A1:D1')
+                print("Set headers for columns A, B, C, D in output2 sheet")
+
+            # Clear only the data in columns A, B, C, D (preserve other columns and KEEP HEADERS IN ROW 1)
             if aggregated_data:
-                # First, clear existing data in columns A, B, C (but PRESERVE the header row)
+                # First, clear existing data in columns A-D (but PRESERVE the header row)
                 existing_data = sheet1.get_all_values()
                 if len(existing_data) > 1:  # If there are data rows beyond header
-                    # Clear only columns A, B, C from row 2 onwards (PRESERVE ROW 1 HEADERS)
+                    # Clear only columns A-D from row 2 onwards (PRESERVE ROW 1 HEADERS)
                     last_row = len(existing_data)
-                    clear_range = f'A2:C{last_row}'
+                    clear_range = f'A2:D{last_row}'
                     sheet1.batch_clear([clear_range])
                     print(f"Cleared existing data in range {clear_range} in output2 sheet (HEADERS PRESERVED)")
-                
-                # Add new data to columns A, B, C only
+
+                # Add new data to columns A-D only, pre-sorted by Smallcase Count descending
+                sorted_data = sorted(aggregated_data, key=lambda x: x['smallcase_count'], reverse=True)
                 data_rows = []
-                for item in aggregated_data:
+                for item in sorted_data:
                     data_rows.append([
                         item['nse_code'],
                         item['smallcase_count'],
+                        item.get('total_weightage', 0),
                         item['smallcase_names']
                     ])
-                
-                # Update only columns A, B, C with new data (starting from row 2, HEADERS IN ROW 1 UNTOUCHED)
+
+                # Update only columns A-D with new data (starting from row 2, HEADERS IN ROW 1 UNTOUCHED)
                 end_row = len(data_rows) + 1
-                sheet1.update(values=data_rows, range_name=f'A2:C{end_row}')
-                print(f"Updated columns A, B, C in output2 sheet with {len(data_rows)} records")
-                print("Row 1 headers and other columns (D, E, F, etc.) preserved with formulas and formatting")
+                sheet1.update(values=data_rows, range_name=f'A2:D{end_row}')
+                print(f"Updated columns A-D in output2 sheet with {len(data_rows)} records")
+                print("Row 1 headers and other columns (E, F, etc.) preserved with formulas and formatting")
+
+                # Google Sheets doesn't keep a sort "live" across API writes - a sort applied
+                # in the sheet UI stays pinned to the old row order once we overwrite the cells.
+                # Remove and reapply a fresh descending sort on Smallcase Count (column B) so the
+                # sheet always reflects the latest order after every update.
+                self.sort_output_sheet_by_smallcase_count(sheet1)
             else:
-                # If no data, clear only columns A, B, C (KEEP HEADERS IN ROW 1)
+                # If no data, clear only columns A-D (KEEP HEADERS IN ROW 1)
                 existing_data = sheet1.get_all_values()
                 if len(existing_data) > 1:
                     last_row = len(existing_data)
-                    clear_range = f'A2:C{last_row}'
+                    clear_range = f'A2:D{last_row}'
                     sheet1.batch_clear([clear_range])
-                    print(f"Cleared data in columns A, B, C in output2 sheet (HEADERS PRESERVED, no new data to add)")
-            
+                    print(f"Cleared data in columns A-D in output2 sheet (HEADERS PRESERVED, no new data to add)")
+
             # Apply filters to the output sheet
             self.apply_filters_to_output_sheet(sheet1)
-            
+
         except Exception as e:
             print(f"Error updating additional output sheet: {e}")
+
+    def sort_output_sheet_by_smallcase_count(self, sheet) -> None:
+        """Sort the output sheet by Smallcase Count (column B) descending, columns A-D only.
+
+        A sort applied through the Sheets UI or a prior API call doesn't stay "attached" to the
+        data - once we overwrite columns A-D with fresh values, the sheet keeps whatever order we
+        wrote them in. So on every update we remove the existing sort state and reapply a fresh
+        descending sort here. The sort range is limited to A:D - columns after D carry conditional
+        formatting and formulas the user added manually, and must never be touched, cleared, or
+        reordered by this script.
+        """
+        try:
+            all_values = sheet.get_all_values()
+            if not all_values or len(all_values) <= 1:
+                print("No data to sort in output sheet")
+                return
+
+            last_row = len(all_values)
+            sort_range = f'A2:D{last_row}'
+            sheet.sort((2, 'des'), range=sort_range)
+            print(f"Sorted {sort_range} by Smallcase Count (column B) descending (columns after D untouched)")
+        except Exception as e:
+            print(f"Error sorting output sheet by Smallcase Count: {e}")
 
     def apply_filters_to_output_sheet(self, sheet) -> None:
         """Apply filters to the additional output sheet (carefully to preserve other columns)"""
@@ -1213,8 +1058,8 @@ class SmallcaseEmailTracker:
                 if len(row) > max_cols:
                     max_cols = len(row)
             
-            # Ensure we include at least columns A, B, C and any additional columns with data
-            last_col = max(3, max_cols)  # At least C column, or the last column with data
+            # Ensure we include at least columns A, B, C, D and any additional columns with data
+            last_col = max(4, max_cols)  # At least D column, or the last column with data
             last_col_letter = chr(ord('A') + last_col - 1)
             
             # First remove any existing filters (carefully)
@@ -1233,46 +1078,53 @@ class SmallcaseEmailTracker:
             print(f"Error applying filters to output sheet: {e}")
 
     def process_all_sheets_data(self) -> None:
-        """Process all individual sheets and aggregate the data, also update Sheet1 last modified dates"""
+        """Process all individual smallcase and advisory sheets and aggregate the data, also update Sheet1 last modified dates"""
         try:
             all_extracted_data = []
             sheet_metadata = {}  # Store last modified dates for Sheet1 updates
-            total_sheets = len([sc for sc in self.smallcase_data if sc['sheet_link']])
+            sheets_to_process = (
+                [sc for sc in self.smallcase_data if sc['sheet_link']]
+                + [adv for adv in self.advisory_data if adv['sheet_link']]
+            )
+            total_sheets = len(sheets_to_process)
             processed_count = 0
-            
-            print(f"Starting to process {total_sheets} individual sheets...")
-            
-            # Process each active smallcase
-            for sc_data in self.smallcase_data:
+
+            print(f"Starting to process {total_sheets} individual sheets (smallcase + advisory)...")
+
+            # Process each active smallcase and advisory sheet
+            for sc_data in sheets_to_process:
                 if sc_data['sheet_link']:
                     processed_count += 1
-                    print(f"[{processed_count}/{total_sheets}] Processing: {sc_data['name']}")
-                    
+                    print(f"[{processed_count}/{total_sheets}] Processing: {sc_data['name']} ({sc_data['type']})")
+
                     try:
                         # Extract data and metadata from the individual sheet in one operation
                         sheet_data, last_modified = self.read_individual_sheet_data_and_metadata(
                             sc_data['sheet_link'], sc_data['name']
                         )
                         all_extracted_data.extend(sheet_data)
-                        
-                        # Store metadata for Sheet1 updates and cache
-                        if last_modified:
+
+                        # Store metadata for Sheet1 updates and cache (only smallcase entries use
+                        # this for the "Sheet Last Updated" column - advisory dates are handled
+                        # separately by process_advisory_sheets/update_sheet1_advisory_dates)
+                        if last_modified and sc_data['type'] == 'smallcase':
                             sheet_metadata[sc_data['name']] = last_modified
+                        if last_modified:
                             self.sheet_metadata_cache[sc_data['sheet_link']] = last_modified
-                        
+
                         print(f"Successfully processed {sc_data['name']}: {len(sheet_data)} records")
                     except Exception as e:
                         print(f"Failed to process {sc_data['name']}: {e}")
                         # Continue with next sheet even if one fails
                         continue
-                    
+
                     # Add a small delay between sheets to avoid rate limits
                     if processed_count < total_sheets:
                         print(f"Waiting {self.api_call_delay} seconds before next sheet...")
                         time.sleep(self.api_call_delay)
-            
+
             print(f"Completed processing all sheets. Total records extracted: {len(all_extracted_data)}")
-            
+
             # Update Sheet1 with last modified dates
             if sheet_metadata:
                 print("Updating Sheet1 with last modified dates...")
@@ -1283,25 +1135,14 @@ class SmallcaseEmailTracker:
             
             # Aggregate the standardized data
             aggregated = self.aggregate_nse_data(standardized_data)
-            
-            # Load advisory smallcase data and merge with aggregated data for rah_smallcase_stocks
-            print("Loading advisory smallcase data...")
-            advisory_data = self.load_advisory_smallcase_data()
-            
-            # Merge advisory data with aggregated data for rah_smallcase_stocks
-            merged_data_for_rah = self.merge_advisory_data_with_aggregated(aggregated, advisory_data)
-            
-            # Update rah_smallcase_stocks with merged data
-            print("Updating rah_smallcase_stocks with merged data...")
-            self.update_sheet2(merged_data_for_rah, use_merged_data=True)
-            
-            # Update sub_smallcase_stocks with original aggregated data (no advisory merge)
-            print("Updating sub_smallcase_stocks with original aggregated data...")
+
+            # Update sub_smallcase_stocks with aggregated data
+            print("Updating sub_smallcase_stocks with aggregated data...")
             self.update_additional_output_sheet(aggregated)
-            
+
             # Store for potential future use
             self.aggregated_data = aggregated
-            
+
             print(f"Successfully processed all sheets. Total unique NSE codes: {len(aggregated)}")
             
         except Exception as e:
