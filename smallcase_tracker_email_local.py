@@ -881,7 +881,9 @@ class SmallcaseEmailTracker:
         nse_groups = {}
 
         for item in all_data:
-            nse_code = item['nse_code']
+            # Normalize to uppercase so the same NSE code isn't split across
+            # groups due to inconsistent casing between source sheets
+            nse_code = item['nse_code'].strip().upper()
             smallcase_name = item['smallcase_name']
             weightage_value = item.get('weightage_value') or 0.0
 
