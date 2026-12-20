@@ -11,6 +11,8 @@ import time
 import io
 import hashlib
 import subprocess
+import sys
+import traceback
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 from bs4 import BeautifulSoup
@@ -24,6 +26,58 @@ from playwright.sync_api import sync_playwright
 # Disable SSL warnings and verification globally
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 ssl._create_default_https_context = ssl._create_unverified_context
+
+class _TeeStream:
+    """Mirror everything written to a stream into an in-memory buffer (for failure emails)"""
+    def __init__(self, stream, buffer):
+        self._stream, self._buffer = stream, buffer
+
+    def write(self, data):
+        self._buffer.write(data)
+        return self._stream.write(data)
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+_LOG_BUFFER = io.StringIO()
+_NOISE_LOG = re.compile(r"^(Clicking 'Load more'|Extracted \d+ smallcases|Waiting \d+ seconds|Record \d+:)")
+
+
+def relevant_log(max_lines: int = 150, max_chars: int = 30000) -> str:
+    """Condense the captured run log: drop repetitive lines, collapse duplicates, keep the tail"""
+    kept, omitted, previous = [], 0, None
+    for line in _LOG_BUFFER.getvalue().splitlines():
+        if not line.strip() or _NOISE_LOG.match(line) or line == previous:
+            omitted += 1
+        else:
+            kept.append(line)
+        previous = line
+    kept = kept[-max_lines:]
+    text = "\n".join(kept)[-max_chars:]
+    if omitted:
+        text += f"\n\n({omitted} repetitive/blank log lines omitted)"
+    return text
+
+
+def send_failure_email_from_config(config_file: str, subject: str, body: str) -> bool:
+    """Send a failure email using only config.json (works even if tracker initialisation failed)"""
+    try:
+        with open(config_file, 'r') as f:
+            email_cfg = json.load(f)['email']
+        subprocess.run(
+            ["mailx", "-s", subject, "-r", email_cfg['sender_email'], *email_cfg['recipient_emails']],
+            input=body, text=True, capture_output=True, check=True
+        )
+        print("Failure email sent via mailx")
+        return True
+    except Exception as e:
+        print(f"Could not send failure email: {e}")
+        return False
+
 
 class SmallcaseEmailTracker:
     def __init__(self, data_file: str = "last_top_smallcase.json", config_file: str = "config.json"):
@@ -2336,24 +2390,46 @@ class SmallcaseEmailTracker:
             print(f"Unexpected error sending email: {e}")
             return False
 
+    def notify_failure(self, reason: str, details: str = "") -> bool:
+        """Email the reason a run stopped early or crashed, plus the relevant log lines"""
+        current_date = datetime.now().strftime("%Y-%m-%d")
+        subject = f"Rebalanced smallcase: {current_date} - RUN INCOMPLETE"
+        body = f"The smallcase tracker did not complete its run.\n\nReason: {reason}\n"
+        if details:
+            body += f"\n{details}\n"
+        body += f"\nRelevant log:\n{'-' * 60}\n{relevant_log()}\n"
+        return self.send_email(subject, body)
+
     def run(self):
-        """Main execution function"""
+        """Main execution function; emails the failure reason if the run stops early or crashes"""
+        try:
+            reason = self._run_impl()
+        except Exception as e:
+            print(f"Unhandled error: {e}")
+            traceback.print_exc()
+            self.notify_failure(f"Unhandled error: {type(e).__name__}: {e}", traceback.format_exc())
+            raise
+        if reason:
+            self.notify_failure(reason)
+
+    def _run_impl(self):
+        """Run the tracker; returns a reason string if it stopped early, else None"""
         print("Fetching latest smallcase data...")
         
         # Check if Google Sheets client is initialized
         if not self.gc:
             print("Google Sheets client not initialized. Exiting.")
-            return
+            return "Google Sheets client could not be initialized"
         
         if not self.smallcase_data:
             print("No smallcase data loaded from Google Sheets. Exiting.")
-            return
+            return "No smallcase data could be loaded from the smallcase_list Google Sheet"
         
         # Fetch current smallcases
         smallcases = self.fetch_smallcases()
         if not smallcases:
             print("No smallcase information found. Exiting.")
-            return
+            return "No smallcases were found on smallcase.com (0 extracted or none newer than the last run)"
         
         print(f"Found {len(smallcases)} smallcases")
         
@@ -2361,7 +2437,7 @@ class SmallcaseEmailTracker:
         smallcases = self.filter_smallcases(smallcases)
         if not smallcases:
             print("No smallcases match the Google Sheets list. Exiting.")
-            return
+            return "None of the fetched smallcases match the smallcase_list Google Sheet"
         
         # Update Sheet1 columns with latest data
         print("Updating Sheet1 columns...")
@@ -2465,5 +2541,16 @@ class SmallcaseEmailTracker:
         print("=" * 60)
 
 if __name__ == "__main__":
-    tracker = SmallcaseEmailTracker()
+    sys.stdout = _TeeStream(sys.stdout, _LOG_BUFFER)
+    sys.stderr = _TeeStream(sys.stderr, _LOG_BUFFER)
+    try:
+        tracker = SmallcaseEmailTracker()
+    except Exception as e:
+        traceback.print_exc()
+        send_failure_email_from_config(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json"),
+            f"Rebalanced smallcase: {datetime.now().strftime('%Y-%m-%d')} - RUN INCOMPLETE",
+            f"The smallcase tracker failed to start.\n\nReason: {type(e).__name__}: {e}\n\n"
+            f"Relevant log:\n{'-' * 60}\n{relevant_log()}\n")
+        raise
     tracker.run()
