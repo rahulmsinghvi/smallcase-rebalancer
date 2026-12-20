@@ -2226,7 +2226,9 @@ class SmallcaseEmailTracker:
                 print("Google Sheets client not initialized; skipping report sheet update")
                 return False
 
-            rows = []
+            # Only written on a successful run, so a failed run leaves the previous info (and
+            # previous "Last run" time) in the sheet
+            rows = [["Last run:", datetime.now().strftime("%Y-%m-%d %H:%M")], ["", ""]]
 
             def add_section(title, items, empty_msg):
                 rows.append([title, ""])
