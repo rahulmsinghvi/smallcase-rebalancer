@@ -49,6 +49,11 @@ class SmallcaseEmailTracker:
         self.rah_smallcase_stocks = self.config['google_sheets']['rah_smallcase_stocks']
         self.sub_smallcase_stocks = self.config['google_sheets']['sub_smallcase_stocks']
 
+        # Report spreadsheet (cleared and rewritten on every run)
+        self.rebalance_report_sheet = self.config['google_sheets'].get(
+            'rebalance_report',
+            'https://docs.google.com/spreadsheets/d/19a1qHmaq7vHmXIukdUnG3LUaQ_Ws_qa86DgywR3n0tA/edit?usp=sharing')
+
         # Initialize Google Sheets client
         self.gc = self.initialize_google_sheets()
 
@@ -1694,7 +1699,8 @@ class SmallcaseEmailTracker:
 
             for link in links:
                 # Extract name from h3 tag
-                name_elem = link.find('h3', class_=lambda x: x and 'SearchResultItemBase-module__title' in x)
+                name_elem = (link.find('h3', attrs={'data-search-result-title': True})
+                             or link.find('h3', class_=lambda x: x and 'SearchResultItemBase-module__title' in x))
                 if not name_elem:
                     continue
 
@@ -1704,7 +1710,7 @@ class SmallcaseEmailTracker:
 
                 # Look for rebalance date in StatBox divs within this link
                 rebalance_date = ''
-                stat_boxes = link.find_all('div', class_=lambda x: x and 'StatBox-module__value' in x)
+                stat_boxes = link.find_all('div', class_=lambda x: x and ('StatBox-module__value' in x or x.endswith('_value')))
 
                 for stat_box in stat_boxes:
                     text = stat_box.get_text(strip=True)
@@ -2287,6 +2293,59 @@ class SmallcaseEmailTracker:
         outdated_sheets.sort(key=lambda x: datetime.strptime(x['rebalanced_date'], '%Y-%m-%d'), reverse=True)
         return outdated_sheets
 
+    def update_rebalance_report_sheet(self, new_rebalanced: List[Dict], outdated_sheets: List[Dict],
+                                      recently_updated_advisory: List[Dict], long_overdue_advisory: List[Dict]) -> bool:
+        """Clear the report Google Sheet and rewrite the first 4 email sections into it.
+
+        The "(with date)" sections are email-only and are intentionally not written here.
+        """
+        try:
+            if not self.gc:
+                print("Google Sheets client not initialized; skipping report sheet update")
+                return False
+
+            rows = []
+
+            def add_section(title, items, empty_msg):
+                rows.append([title, ""])
+                if items:
+                    rows.extend(items)
+                else:
+                    rows.append([empty_msg, ""])
+                rows.append(["", ""])
+
+            rebalanced_rows = []
+            for i, sc in enumerate(new_rebalanced or [], 1):
+                rebalanced_date = (sc.get('lastRebalanced') or '').split('T')[0] or "Unknown"
+                rebalanced_rows.append([f"{i}. {sc['name']}", rebalanced_date])
+            add_section("Rebalanced Smallcase:", rebalanced_rows,
+                        "No new rebalanced smallcases since last run.")
+
+            recent_rows = [[f"{i}. {a['name']}", str(a['last_updated'])]
+                           for i, a in enumerate(recently_updated_advisory or [], 1)]
+            add_section("Recently updated Advisory:", recent_rows,
+                        "No advisory sheets updated recently.")
+
+            outdated_rows = [[f"{i}. {s['name']}", s['rebalanced_date']]
+                             for i, s in enumerate(outdated_sheets or [], 1)]
+            add_section("Smallcase sheet yet to be updated:", outdated_rows,
+                        "All smallcase sheets are up to date.")
+
+            overdue_rows = [[f"{i}. {a['name']}", ""]
+                            for i, a in enumerate(long_overdue_advisory or [], 1)]
+            add_section("Advisory sheet not updated from long time:", overdue_rows,
+                        "All advisory sheets have been updated within the last 4 weeks.")
+
+            spreadsheet = self.gc.open_by_url(self.rebalance_report_sheet)
+            sheet = spreadsheet.sheet1
+            sheet.clear()
+            sheet.update(values=rows, range_name=f'A1:B{len(rows)}')
+            print(f"Updated report sheet '{spreadsheet.title}' with {len(rows)} rows")
+            return True
+        except Exception as e:
+            print(f"Error updating report sheet: {e}")
+            return False
+
     def format_message_content(self, new_rebalanced: List[Dict], outdated_sheets: List[Dict], 
                               recently_updated_advisory: List[Dict], long_overdue_advisory: List[Dict]) -> tuple:
         """Format the email subject and body with all sections"""
@@ -2471,6 +2530,10 @@ class SmallcaseEmailTracker:
         print("Checking Google Sheets update status...")
         outdated_sheets = self.check_sheets_update_status(None)
         
+        # Overwrite the report Google Sheet with the first 4 sections
+        self.update_rebalance_report_sheet(new_rebalanced, outdated_sheets,
+                                           recently_updated_advisory, long_overdue_advisory)
+
         # Format and send email
         subject, message = self.format_message_content(new_rebalanced, outdated_sheets, 
                                                       recently_updated_advisory, long_overdue_advisory)

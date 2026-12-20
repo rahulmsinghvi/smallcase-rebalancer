@@ -47,6 +47,11 @@ class SmallcaseEmailTracker:
         # Output spreadsheet URLs from config
         self.sub_smallcase_stocks = self.config['google_sheets']['sub_smallcase_stocks']
 
+        # Report spreadsheet (cleared and rewritten on every run)
+        self.rebalance_report_sheet = self.config['google_sheets'].get(
+            'rebalance_report',
+            'https://docs.google.com/spreadsheets/d/19a1qHmaq7vHmXIukdUnG3LUaQ_Ws_qa86DgywR3n0tA/edit?usp=sharing')
+
         # Initialize Google Sheets client
         self.gc = self.initialize_google_sheets()
 
@@ -62,6 +67,9 @@ class SmallcaseEmailTracker:
         
         # Store sheet metadata to avoid duplicate API calls
         self.sheet_metadata_cache = {}
+
+        # Sheet links the service account cannot open (reported as "No Access")
+        self.no_access_links = set()
 
         # Persistent content-hash cache used for change detection, since Drive API's
         # modifiedTime is blocked by VPC-SC in this environment
@@ -362,6 +370,9 @@ class SmallcaseEmailTracker:
             if not self.gc or not sheet_link:
                 return None
 
+            if sheet_link in self.no_access_links:
+                return None
+
             # Check in-memory cache first (avoids duplicate work within a single run)
             if sheet_link in self.sheet_metadata_cache:
                 return self.sheet_metadata_cache[sheet_link]
@@ -403,8 +414,34 @@ class SmallcaseEmailTracker:
             return last_changed
 
         except Exception as e:
+            self._mark_no_access(sheet_link, e)
             print(f"Error in get_sheet_last_modified_date for {sheet_link}: {e}")
             return None
+
+    NO_ACCESS = "No Access"
+
+    @staticmethod
+    def _is_access_error(e: Exception) -> bool:
+        """True if the error means the service account lacks access to the file (not quota/policy errors)"""
+        msg = str(e).lower()
+        if any(k in msg for k in ('quota', 'rate limit', 'ratelimit', 'vpc', "organization's policy")):
+            return False
+        if isinstance(e, (PermissionError, gspread.exceptions.SpreadsheetNotFound)):
+            return True
+        if isinstance(e, gspread.exceptions.APIError):
+            return getattr(e.response, 'status_code', None) in (401, 403, 404)
+        if isinstance(e, HttpError):
+            return getattr(e.resp, 'status', None) in (401, 403, 404)
+        return False
+
+    def _mark_no_access(self, sheet_link: str, e: Exception) -> bool:
+        """Record the sheet as inaccessible if the error is an access error"""
+        if sheet_link and self._is_access_error(e):
+            if sheet_link not in self.no_access_links:
+                print(f"NO ACCESS to sheet: {sheet_link} ({type(e).__name__})")
+            self.no_access_links.add(sheet_link)
+            return True
+        return False
 
     def execute_with_retry(self, func, *args, **kwargs):
         """Execute a function with retry logic for API rate limits"""
@@ -424,6 +461,8 @@ class SmallcaseEmailTracker:
                     time.sleep(wait_time)
                 else:
                     print(f"Non-rate-limit error on attempt {attempt + 1}: {e}")
+                    if self._is_access_error(e):
+                        raise e  # Retrying will not grant access
                     if attempt == self.max_retries - 1:
                         raise e
                     time.sleep(5)  # Short delay for other errors
@@ -640,6 +679,7 @@ class SmallcaseEmailTracker:
             return self.process_sheet_data(all_values, smallcase_name, last_modified_date)
 
         except Exception as e:
+            self._mark_no_access(sheet_link, e)
             print(f"Error reading Google Sheets data for {smallcase_name}: {e}")
             return [], None
 
@@ -706,6 +746,10 @@ class SmallcaseEmailTracker:
                 return [], last_modified_date
             
         except Exception as e:
+            if self._is_access_error(e):
+                for sd in list(self.smallcase_data) + list(self.advisory_data):
+                    if sd['sheet_link'] and sheet_id in sd['sheet_link']:
+                        self._mark_no_access(sd['sheet_link'], e)
             print(f"Error reading Excel data for {smallcase_name}: {e}")
             return [], None
 
@@ -1225,7 +1269,15 @@ class SmallcaseEmailTracker:
             for advisory in self.advisory_data:
                 if advisory['sheet_link']:
                     print(f"Checking advisory: {advisory['name']}")
-                    
+
+                    if advisory['sheet_link'] in self.no_access_links:
+                        long_overdue.append({
+                            'name': advisory['name'],
+                            'last_updated': self.NO_ACCESS
+                        })
+                        print(f"  -> {self.NO_ACCESS}")
+                        continue
+
                     # Get sheet last modified date
                     last_modified = self.get_sheet_last_modified_date(advisory['sheet_link'], smallcase_name=advisory['name'])
 
@@ -1505,7 +1557,8 @@ class SmallcaseEmailTracker:
 
             for link in links:
                 # Extract name from h3 tag
-                name_elem = link.find('h3', class_=lambda x: x and 'SearchResultItemBase-module__title' in x)
+                name_elem = (link.find('h3', attrs={'data-search-result-title': True})
+                             or link.find('h3', class_=lambda x: x and 'SearchResultItemBase-module__title' in x))
                 if not name_elem:
                     continue
 
@@ -1515,7 +1568,7 @@ class SmallcaseEmailTracker:
 
                 # Look for rebalance date in StatBox divs within this link
                 rebalance_date = ''
-                stat_boxes = link.find_all('div', class_=lambda x: x and 'StatBox-module__value' in x)
+                stat_boxes = link.find_all('div', class_=lambda x: x and ('StatBox-module__value' in x or x.endswith('_value')))
 
                 for stat_box in stat_boxes:
                     text = stat_box.get_text(strip=True)
@@ -1959,6 +2012,16 @@ class SmallcaseEmailTracker:
                         sheet_last_updated = record.get('Sheet Last Updated', '').strip()
                         skip_rebalance = record.get('Skip Rebalance', '').strip()
 
+                        # Sheet we cannot open: flag it so the admin can grant access
+                        if record.get('Google Sheets File Link', '').strip() in self.no_access_links:
+                            outdated_sheets.append({
+                                'name': name,
+                                'rebalanced_date': last_rebalanced,
+                                'sheet_updated_date': self.NO_ACCESS,
+                                'no_access': True
+                            })
+                            continue
+
                         # Check if sheet is outdated (Sheet Last Updated < Last Rebalanced)
                         if last_rebalanced:
                             try:
@@ -2016,7 +2079,7 @@ class SmallcaseEmailTracker:
                 print(f"Error checking sheets update status: {e}")
 
             # Sort by rebalanced date in descending order (most recent first)
-            outdated_sheets.sort(key=lambda x: datetime.strptime(x['rebalanced_date'], '%Y-%m-%d'), reverse=True)
+            outdated_sheets.sort(key=lambda x: x['rebalanced_date'] or '', reverse=True)
             return outdated_sheets
 
         # Original behavior: check smallcases from website fetch
@@ -2098,6 +2161,59 @@ class SmallcaseEmailTracker:
         outdated_sheets.sort(key=lambda x: datetime.strptime(x['rebalanced_date'], '%Y-%m-%d'), reverse=True)
         return outdated_sheets
 
+    def update_rebalance_report_sheet(self, new_rebalanced: List[Dict], outdated_sheets: List[Dict],
+                                      recently_updated_advisory: List[Dict], long_overdue_advisory: List[Dict]) -> bool:
+        """Clear the report Google Sheet and rewrite the first 4 email sections into it.
+
+        The "(with date)" sections are email-only and are intentionally not written here.
+        """
+        try:
+            if not self.gc:
+                print("Google Sheets client not initialized; skipping report sheet update")
+                return False
+
+            rows = []
+
+            def add_section(title, items, empty_msg):
+                rows.append([title, ""])
+                if items:
+                    rows.extend(items)
+                else:
+                    rows.append([empty_msg, ""])
+                rows.append(["", ""])
+
+            rebalanced_rows = []
+            for i, sc in enumerate(new_rebalanced or [], 1):
+                rebalanced_date = (sc.get('lastRebalanced') or '').split('T')[0] or "Unknown"
+                rebalanced_rows.append([f"{i}. {sc['name']}", rebalanced_date])
+            add_section("Rebalanced Smallcase:", rebalanced_rows,
+                        "No new rebalanced smallcases since last run.")
+
+            recent_rows = [[f"{i}. {a['name']}", str(a['last_updated'])]
+                           for i, a in enumerate(recently_updated_advisory or [], 1)]
+            add_section("Recently updated Advisory:", recent_rows,
+                        "No advisory sheets updated recently.")
+
+            outdated_rows = [[f"{i}. {s['name']}", self.NO_ACCESS if s.get('no_access') else s['rebalanced_date']]
+                             for i, s in enumerate(outdated_sheets or [], 1)]
+            add_section("Smallcase sheet yet to be updated:", outdated_rows,
+                        "All smallcase sheets are up to date.")
+
+            overdue_rows = [[f"{i}. {a['name']}", self.NO_ACCESS if a['last_updated'] == self.NO_ACCESS else ""]
+                            for i, a in enumerate(long_overdue_advisory or [], 1)]
+            add_section("Advisory sheet not updated from long time:", overdue_rows,
+                        "All advisory sheets have been updated within the last 4 weeks.")
+
+            spreadsheet = self.gc.open_by_url(self.rebalance_report_sheet)
+            sheet = spreadsheet.sheet1
+            sheet.clear()
+            sheet.update(values=rows, range_name=f'A1:B{len(rows)}')
+            print(f"Updated report sheet '{spreadsheet.title}' with {len(rows)} rows")
+            return True
+        except Exception as e:
+            print(f"Error updating report sheet: {e}")
+            return False
+
     def format_message_content(self, new_rebalanced: List[Dict], outdated_sheets: List[Dict], 
                               recently_updated_advisory: List[Dict], long_overdue_advisory: List[Dict]) -> tuple:
         """Format the email subject and body with all sections"""
@@ -2140,7 +2256,10 @@ class SmallcaseEmailTracker:
         message_parts.append("")  # Empty line after header
         if outdated_sheets:
             for i, sheet in enumerate(outdated_sheets, 1):
-                message_parts.append(f"{i}. {sheet['name']} (Rebalance: {sheet['rebalanced_date']})")
+                if sheet.get('no_access'):
+                    message_parts.append(f"{i}. {sheet['name']} ({self.NO_ACCESS})")
+                else:
+                    message_parts.append(f"{i}. {sheet['name']} (Rebalance: {sheet['rebalanced_date']})")
         else:
             message_parts.append("All smallcase sheets are up to date.")
         
@@ -2151,7 +2270,10 @@ class SmallcaseEmailTracker:
         message_parts.append("")  # Empty line after header
         if long_overdue_advisory:
             for i, advisory in enumerate(long_overdue_advisory, 1):
-                message_parts.append(f"{i}. {advisory['name']}")
+                if advisory['last_updated'] == self.NO_ACCESS:
+                    message_parts.append(f"{i}. {advisory['name']} ({self.NO_ACCESS})")
+                else:
+                    message_parts.append(f"{i}. {advisory['name']}")
         else:
             message_parts.append("All advisory sheets have been updated within the last 4 weeks.")
         
@@ -2162,7 +2284,7 @@ class SmallcaseEmailTracker:
         message_parts.append("")  # Empty line after header
         if outdated_sheets:
             for i, sheet in enumerate(outdated_sheets, 1):
-                message_parts.append(f"{i}. {sheet['name']} (Rebalance: {sheet['rebalanced_date']}, Updated: {sheet['sheet_updated_date']})")
+                message_parts.append(f"{i}. {sheet['name']} (Rebalance: {sheet['rebalanced_date'] or 'Unknown'}, Updated: {sheet['sheet_updated_date']})")
         else:
             message_parts.append("All smallcase sheets are up to date.")
         
@@ -2280,6 +2402,10 @@ class SmallcaseEmailTracker:
         print("Checking Google Sheets update status...")
         outdated_sheets = self.check_sheets_update_status(None)
         
+        # Overwrite the report Google Sheet with the first 4 sections
+        self.update_rebalance_report_sheet(new_rebalanced, outdated_sheets,
+                                           recently_updated_advisory, long_overdue_advisory)
+
         # Format and send email
         subject, message = self.format_message_content(new_rebalanced, outdated_sheets, 
                                                       recently_updated_advisory, long_overdue_advisory)
